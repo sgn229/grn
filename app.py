@@ -21,11 +21,12 @@ from services import extractor_subtitles
 from services import wg_tunnels
 from services import tor_proxy
 from services import cloudflare_dns
+from services import cloudflared_tunnel
 from services.recording_manager import RecordingManager
 from routes.recordings import setup_recording_routes
 from routes.wg_tunnels import setup_wg_tunnel_routes
 from routes.tor_proxy import setup_tor_proxy_routes
-from routes.dlstreams_ticket import setup_dlstreams_ticket_routes
+from routes.cloudflared import setup_cloudflared_routes
 
 logger = logging.getLogger(__name__)
 
@@ -161,8 +162,8 @@ def create_app():
     setup_wg_tunnel_routes(app)
     # Tor SOCKS5 tunnel + admin panel
     setup_tor_proxy_routes(app)
-    # Manual DLStreams premium page ticket entry
-    setup_dlstreams_ticket_routes(app)
+    # Cloudflare Quick / Named Tunnel admin API
+    setup_cloudflared_routes(app)
     
     # Gestore OPTIONS generico per CORS
     app.router.add_route('OPTIONS', '/{tail:.*}', proxy.handle_options)
@@ -176,6 +177,7 @@ def create_app():
             asyncio.create_task(proxy.start_tasks()),
             asyncio.create_task(wg_tunnels.keepalive_loop()),
             asyncio.create_task(tor_proxy.keepalive_loop()),
+            asyncio.create_task(cloudflared_tunnel.keepalive_loop()),
         ]
         recording_manager.start_cleanup_loop()
     app.on_startup.append(on_startup)
@@ -188,6 +190,7 @@ def create_app():
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         await tor_proxy.stop()
+        await cloudflared_tunnel.stop(manual=False)
         await proxy._run_warp_control("stop")
         await recording_manager.shutdown()
         await shutdown_flare_solver()
