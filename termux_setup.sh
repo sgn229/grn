@@ -45,11 +45,19 @@ termux-setup-storage 2>/dev/null || true
 # complete native environment aligned before installing individual packages;
 # otherwise curl and its OpenSSL/ngtcp2 libraries can end up ABI-incompatible.
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y
-pkg install -y proot-distro git curl wget screen
+DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y \
+    -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" \
+    proot-distro git curl wget screen
+apt-get clean
 log "Termux packages installed."
 
 info "Phase 2/6: Setting up Ubuntu environment..."
+HOST_ARCH="$(uname -m)"
+if [ "$HOST_ARCH" = "i386" ] || [ "$HOST_ARCH" = "i686" ]; then
+    err "32-bit x86 ($HOST_ARCH) is unsupported: Ubuntu proot-distro provides armv7, arm64, and amd64 only."
+fi
 PROOT_DISTRO_VERSION="$(proot-distro --version 2>/dev/null || true)"
 if [[ "$PROOT_DISTRO_VERSION" =~ ([0-9]+)(\.|$) ]] && (( BASH_REMATCH[1] >= 5 )); then
     # proot-distro v5 installs OCI images instead of the legacy distribution
@@ -83,30 +91,71 @@ proot-distro login "$DISTRO_NAME" -- bash -s <<'UBUNTU_SETUP'
         ASOUND_PACKAGE="libasound2t64"
     fi
 
-    echo "[INFO] Inside Ubuntu: Installing Python, Node.js and runtime packages..."
-    apt-get install -y --fix-missing \
-        python3 python3-venv python-is-python3 python3-pip git curl wget \
+    echo "[INFO] Inside Ubuntu: Installing Python, browser, media and runtime packages..."
+    apt-get install -y --no-install-recommends --fix-missing \
+        python3 python3-venv python-is-python3 python3-pip git curl wget xz-utils \
+        software-properties-common gnupg ca-certificates procps jq wireguard-tools \
+        xvfb xauth ffmpeg tor tor-geoipdb fonts-liberation fonts-dejavu \
         libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 \
         libxdamage1 libxfixes3 libxrandr2 libgbm1 "$ASOUND_PACKAGE" libpango-1.0-0 libcairo2 \
-        libatspi2.0-0 fonts-liberation ca-certificates nodejs npm procps jq wireguard-tools \
-        libxshmfence1 libglu1-mesa libx11-xcb1 libxcb-dri3-0 libxss1 libxtst6 libxslt1.1
+        libatspi2.0-0 libxshmfence1 libglu1-mesa libx11-xcb1 libxcb-dri3-0 libxss1 libxtst6 libxslt1.1
 
-    if ! command -v node >/dev/null 2>&1; then
-        if command -v nodejs >/dev/null 2>&1; then
-            NODEJS_BIN="$(command -v nodejs)"
-            NODE_LINK="/usr/local/bin/node"
-            if [ -e "$NODE_LINK" ] || [ -L "$NODE_LINK" ]; then
-                echo "[FATAL] $NODE_LINK exists but does not provide a working node command; refusing to overwrite it." >&2
-                exit 1
-            fi
-            echo "[INFO] Inside Ubuntu: Creating $NODE_LINK -> $NODEJS_BIN..."
-            install -d -m 0755 "$(dirname "$NODE_LINK")"
-            ln -s "$NODEJS_BIN" "$NODE_LINK"
-        else
-            echo "[FATAL] The nodejs package was installed, but neither node nor nodejs is available." >&2
-            exit 1
+    ARCH="$(dpkg --print-architecture)"
+    case "$ARCH" in
+        amd64) NODE_ARCH="x64" ;;
+        arm64) NODE_ARCH="arm64" ;;
+        *) NODE_ARCH="" ;;
+    esac
+
+    if [ "$ARCH" = "amd64" ] || [ "$ARCH" = "arm64" ]; then
+        if ! grep -rq "xtradeb/apps" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+            echo "[INFO] Inside Ubuntu: Adding ppa:xtradeb/apps for native Chromium..."
+            add-apt-repository -y ppa:xtradeb/apps
+            apt-get update -y
+        fi
+        echo "[INFO] Inside Ubuntu: Installing Chromium and ChromeDriver..."
+        apt-get install -y --no-install-recommends --fix-missing chromium chromium-driver libgl1-mesa-dri
+        if command -v chromedriver >/dev/null 2>&1; then
+            mkdir -p /app
+            ln -sf "$(command -v chromedriver)" /app/chromedriver
+        fi
+    else
+        echo "[WARN] Native Chromium PPA is not enabled for ${ARCH}; Turnstile/FlareSolverr may be unavailable."
+    fi
+
+    NEED_NODE26=0
+    if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+        NEED_NODE26=1
+    else
+        NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+        if [ "$NODE_MAJOR" -lt 26 ]; then
+            NEED_NODE26=1
         fi
     fi
+
+    if [ "$NEED_NODE26" -eq 1 ]; then
+        if [ -n "$NODE_ARCH" ]; then
+            echo "[INFO] Inside Ubuntu: Installing official Node.js 26 (${NODE_ARCH})..."
+            NODE_SHASUMS="$(curl -fsSL --retry 3 --connect-timeout 20 https://nodejs.org/dist/latest-v26.x/SHASUMS256.txt)"
+            NODE_TARBALL="$(printf '%s\n' "$NODE_SHASUMS" | awk -v pat="linux-${NODE_ARCH}\\.tar\\.xz$" '$2 ~ pat {print $2; exit}')"
+            NODE_SHA="$(printf '%s\n' "$NODE_SHASUMS" | awk -v file="$NODE_TARBALL" '$2 == file {print $1; exit}')"
+            if [ -z "$NODE_TARBALL" ] || [ -z "$NODE_SHA" ]; then
+                echo "[FATAL] Could not resolve Node.js 26 tarball for ${NODE_ARCH}." >&2
+                exit 1
+            fi
+            curl -fL --retry 3 --connect-timeout 20 -o "/tmp/${NODE_TARBALL}" "https://nodejs.org/dist/latest-v26.x/${NODE_TARBALL}"
+            printf '%s  /tmp/%s\n' "$NODE_SHA" "$NODE_TARBALL" | sha256sum -c -
+            rm -f /usr/local/bin/node /usr/local/bin/npm /usr/local/bin/npx
+            tar -xJf "/tmp/${NODE_TARBALL}" -C /usr/local --strip-components=1
+            rm -f "/tmp/${NODE_TARBALL}"
+        else
+            echo "[WARN] Node.js 26 has no official binary for ${ARCH}; falling back to apt nodejs/npm."
+            apt-get install -y --no-install-recommends --fix-missing nodejs npm
+        fi
+    fi
+
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
 
     echo "[INFO] Inside Ubuntu: Verifying the Node.js toolchain..."
     command -v node
@@ -154,6 +203,24 @@ proot-distro login "$DISTRO_NAME" -- bash -s <<'UBUNTU_SETUP'
         echo "[WARN] warp-register install failed: WARP stays unavailable."
     fi
 
+    FLARESOLVERR_VERSION="3.5.2"
+    FLARESOLVERR_DIR="/opt/flaresolverr"
+    FLARESOLVERR_STAMP="${FLARESOLVERR_DIR}/.ep_version"
+    if [ "$ARCH" = "amd64" ] || [ "$ARCH" = "arm64" ]; then
+        if [ ! -f "${FLARESOLVERR_DIR}/src/flaresolverr.py" ] || [ "$(cat "$FLARESOLVERR_STAMP" 2>/dev/null || true)" != "$FLARESOLVERR_VERSION" ]; then
+            echo "[INFO] Inside Ubuntu: Installing FlareSolverr v${FLARESOLVERR_VERSION}..."
+            rm -rf "$FLARESOLVERR_DIR"
+            git clone --depth 1 --branch "v${FLARESOLVERR_VERSION}" \
+                https://github.com/FlareSolverr/FlareSolverr.git "$FLARESOLVERR_DIR"
+            rm -rf "${FLARESOLVERR_DIR}/.git"
+            printf '%s\n' "$FLARESOLVERR_VERSION" > "$FLARESOLVERR_STAMP"
+        else
+            echo "[INFO] FlareSolverr v${FLARESOLVERR_VERSION} already installed."
+        fi
+    else
+        echo "[WARN] Skipping local FlareSolverr install on 32-bit (${ARCH})."
+    fi
+
     EP_DIR="/root/EasyProxy"
     EP_REPO="https://github.com/realbestia1/EasyProxy.git"
 
@@ -174,11 +241,23 @@ proot-distro login "$DISTRO_NAME" -- bash -s <<'UBUNTU_SETUP'
     VENV_PYTHON="$VENV_DIR/bin/python"
 
     echo "[INFO] Upgrading pip in the virtual environment..."
-    "$VENV_PYTHON" -m pip install --upgrade pip setuptools wheel
+    "$VENV_PYTHON" -m pip install --no-cache-dir --upgrade pip setuptools wheel
+
+    if [ -f "${FLARESOLVERR_DIR}/requirements.txt" ]; then
+        echo "[INFO] Installing FlareSolverr requirements..."
+        "$VENV_PYTHON" -m pip install --no-cache-dir -r "${FLARESOLVERR_DIR}/requirements.txt"
+    fi
 
     echo "[INFO] Installing EasyProxy requirements..."
     cd "$EP_DIR"
     "$VENV_PYTHON" -m pip install --no-cache-dir -r requirements.txt
+
+    echo "[INFO] Installing Node.js runner dependencies..."
+    if [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 20 ]; then
+        npm install --no-cache --no-save --prefix "$EP_DIR" happy-dom@20.10.6 undici
+    else
+        echo "[WARN] Node < 20 detected; skipping happy-dom@20.10.6."
+    fi
 
     if [ ! -f "$EP_DIR/.env" ]; then
         {
@@ -236,6 +315,8 @@ echo "[$(date '+%Y-%m-%d %H:%M:%S')] EasyProxy bootstrap"
 echo "=================================================="
 
 export ENABLE_WARP="${ENABLE_WARP:-false}"
+export FLARESOLVERR_DIR="/opt/flaresolverr"
+export FLARESOLVERR_LOG_LEVEL="${FLARESOLVERR_LOG_LEVEL:-error}"
 
 if [ ! -d "$EP_DIR" ]; then
     echo "[FATAL] $EP_DIR not found inside Ubuntu."
@@ -253,6 +334,23 @@ if [ -f .env ]; then
     # shellcheck disable=SC1091
     . ./.env
     set +a
+fi
+
+# Force Cloudflare DNS for every process (Chromium, Node, FlareSolverr), mirroring entrypoint.sh.
+if [ -w /etc/resolv.conf ]; then
+    if "$VENV_PYTHON" - <<'PY' >/dev/null 2>&1
+import dns.resolver
+r = dns.resolver.Resolver(configure=False)
+r.nameservers = ["1.1.1.1"]
+r.lifetime = 3
+r.resolve("cloudflare.com", "A")
+PY
+    then
+        printf 'nameserver 1.1.1.1\nnameserver 1.0.0.1\noptions timeout:2 attempts:2\n' > /etc/resolv.conf
+        echo "DNS: Cloudflare (1.1.1.1, 1.0.0.1)."
+    else
+        echo "DNS: Cloudflare unreachable from this network; keeping current resolver."
+    fi
 fi
 
 PORT=${PORT:-7860}
@@ -379,7 +477,8 @@ echo "Updating Termux packages..."
 # Use apt-get directly: the pkg wrapper depends on curl and cannot repair a
 # partially upgraded Termux installation when curl itself no longer starts.
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y
+DEBIAN_FRONTEND=noninteractive apt-get full-upgrade -y \
+    -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
 
 SETUP_URL="https://raw.githubusercontent.com/realbestia1/EasyProxy/main/termux_setup.sh?$(date +%s)"
 SETUP_SCRIPT="$(mktemp)"
@@ -428,7 +527,10 @@ fi
 
 # Compatibility cleanup for processes started by older EasyProxy launchers.
 pkill -TERM -f 'python3.*(app|easyproxy_start)' 2>/dev/null || true
+pkill -TERM -f 'flaresolverr\.py' 2>/dev/null || true
 pkill -TERM -x wireproxy 2>/dev/null || true
+pkill -TERM -x tor 2>/dev/null || true
+pkill -TERM -x chromedriver 2>/dev/null || true
 pkill -TERM Xvfb 2>/dev/null || true
 GUEST_STOP
     echo "Warning: could not stop guest processes through proot-distro login." >&2
@@ -526,23 +628,57 @@ proot-distro login "$DISTRO_NAME" -- bash -s <<'FINAL_VERIFY'
     verify_component() {
         label="$1"
         binary="$2"
+        flag="${3:---version}"
 
         if path="$(command -v "$binary" 2>/dev/null)" && \
-                version="$("$binary" --version 2>&1)" && [ -n "$version" ]; then
+                version="$("$binary" "$flag" 2>&1)" && [ -n "$version" ]; then
             version="${version%%$'\n'*}"
-            printf '  %-10s %-7s %-28s %s\n' "$label" "OK" "$path" "$version"
+            printf '  %-14s %-7s %-28s %s\n' "$label" "OK" "$path" "$version"
         else
-            printf '  %-10s %-7s %s\n' "$label" "MISSING" "command: $binary"
+            printf '  %-14s %-7s %s\n' "$label" "MISSING" "command: $binary"
             failures=$((failures + 1))
         fi
     }
 
+    verify_file() {
+        label="$1"
+        filepath="$2"
+        required="${3:-1}"
+
+        if [ -e "$filepath" ]; then
+            printf '  %-14s %-7s %s\n' "$label" "OK" "$filepath"
+        elif [ "$required" -eq 0 ]; then
+            printf '  %-14s %-7s %s\n' "$label" "SKIP" "$filepath"
+        else
+            printf '  %-14s %-7s %s\n' "$label" "MISSING" "$filepath"
+            failures=$((failures + 1))
+        fi
+    }
+
+    ARCH="$(dpkg --print-architecture)"
+    REQ_64=0
+    if [ "$ARCH" = "amd64" ] || [ "$ARCH" = "arm64" ]; then
+        REQ_64=1
+    fi
+
     echo ""
     echo "EasyProxy component verification:"
-    printf '  %-10s %-7s %-28s %s\n' "Component" "Status" "Command" "Version"
+    printf '  %-14s %-7s %-28s %s\n' "Component" "Status" "Command" "Version"
     verify_component "Python" "python3"
     verify_component "Node" "node"
     verify_component "npm" "npm"
+    verify_component "FFmpeg" "ffmpeg" "-version"
+    verify_component "Tor" "tor"
+    verify_file "Xvfb" "$(command -v Xvfb 2>/dev/null || echo /usr/bin/Xvfb)" 1
+    if [ "$REQ_64" -eq 1 ]; then
+        CHROME_BIN="$(command -v chromium 2>/dev/null || command -v chromium-browser 2>/dev/null || true)"
+        verify_component "Chromium" "${CHROME_BIN:-chromium}"
+        verify_component "ChromeDriver" "chromedriver"
+        verify_file "DriverMarker" "/app/chromedriver" 1
+        verify_file "happy-dom" "/root/EasyProxy/node_modules/happy-dom/package.json" 1
+        verify_file "undici" "/root/EasyProxy/node_modules/undici/package.json" 1
+        verify_file "FlareSolverr" "/opt/flaresolverr/src/flaresolverr.py" 1
+    fi
 
     if [ "$failures" -ne 0 ]; then
         echo "[FATAL] Final verification failed: $failures required component(s) are unavailable." >&2
