@@ -34,17 +34,27 @@ class VoeExtractor(BaseExtractor):
                 async with async_session_cls(impersonate="chrome124") as curl_session:
                     c_resp = await curl_session.get(
                         url,
-                        headers={"User-Agent": self.base_headers["User-Agent"]},
+                        headers={
+                            "User-Agent": self.base_headers["User-Agent"],
+                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                            "Accept-Language": "en-US,en;q=0.9",
+                        },
                         proxies=proxies,
-                        timeout=15.0,
+                        verify=_cfg.get_ssl_setting_for_url(url),
+                        timeout=20.0,
                         allow_redirects=True,
                     )
                     status = int(getattr(c_resp, "status_code", 0) or 0)
                     if 200 <= status < 300 and (c_resp.text or ""):
                         return c_resp.text, str(getattr(c_resp, "url", url) or url)
+                    raise ExtractorError(
+                        f"{base_err}; curl fallback HTTP {status} for {getattr(c_resp, 'url', url)}"
+                    ) from base_err
+            except ExtractorError:
+                raise
             except Exception as curl_err:
                 logger.debug("VOE: curl_cffi fallback failed for %s: %s", url, curl_err)
-            raise base_err
+                raise ExtractorError(f"{base_err}; curl fallback failed ({curl_err})") from base_err
 
     async def _fetch_external_scripts(self, url: str, text: str) -> list[str]:
         """Fetch all external JS files linked in the page and return their content."""

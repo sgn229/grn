@@ -179,11 +179,14 @@ def create_app():
             asyncio.create_task(tor_proxy.keepalive_loop()),
             asyncio.create_task(cloudflared_tunnel.keepalive_loop()),
         ]
+        from services import trawl_install
+        if trawl_install.auto_install_enabled():
+            app['_startup_tasks'].append(asyncio.create_task(trawl_install.install()))
         recording_manager.start_cleanup_loop()
     app.on_startup.append(on_startup)
 
     async def on_shutdown(app):
-        from services.flaresolverr import shutdown_flare_solver
+        from services.trawl import shutdown_trawl
         tasks = app.pop('_startup_tasks', ())
         for t in tasks:
             t.cancel()
@@ -193,7 +196,7 @@ def create_app():
         await cloudflared_tunnel.stop(manual=False)
         await proxy._run_warp_control("stop")
         await recording_manager.shutdown()
-        await shutdown_flare_solver()
+        await shutdown_trawl()
     app.on_shutdown.append(on_shutdown)
     
     return app
