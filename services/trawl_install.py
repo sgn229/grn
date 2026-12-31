@@ -25,12 +25,12 @@ from config_store import CONFIG_DIR
 
 logger = logging.getLogger(__name__)
 
-VERSION = "2.0.1"
+VERSION = "2.1.0"
 _URL = "https://github.com/germondai/trawl/releases/download/v{version}/trawl-runtime-{target}.zip"
 _RUNTIMES = {
-    ("win32", "amd64"): ("win32-x64", "9c871d276ab6253993c94db1935ae6fea98f726ec17514f59b98db3b9bf0fa54"),
-    ("linux", "x86_64"): ("linux-x64", "53bfd7862bcf030ecbe04be221b55c511be9a7acf35e07da171c61501f37ee06"),
-    ("linux", "aarch64"): ("linux-arm64", "3e8bed9b879d5c23506a93b22c060bcaf38e84ec0a34826b031a2837b44c260f"),
+    ("win32", "amd64"): ("win32-x64", "017f26bf11565d5795f4a2d4dfe9e8bd3e3b65e0482ef3f7ffd4400c247ba963"),
+    ("linux", "x86_64"): ("linux-x64", "02bd3ee30c396d84cbf5062b719b284201b163840c6f0088f04fb8df763c12e7"),
+    ("linux", "aarch64"): ("linux-arm64", "cdbeb0b0657d094f2fc83500067946db73b0d73b3df26f991cd6a6cb16461475"),
 }
 _EXECUTABLES = ("trawl-server", "trawl-engine", "trawl-waf", "ffmpeg")
 
@@ -126,37 +126,47 @@ async def _install_engine() -> None:
 
 async def _install_browser() -> None:
     """Let the runtime download, verify and activate its own browser (~1.3 GB, resumable)."""
-    process = await asyncio.create_subprocess_exec(
-        str(_SERVER), "--manage", "--progress", "--watch-parent",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
-    result = asyncio.create_task(process.stdout.read())
-    try:
-        request = {"action": "installBrowser", "home": str(HOME), "resume": True}
-        # stdin stays open: closing it tells the runtime that its parent is gone.
-        process.stdin.write(json.dumps(request).encode() + b"\n")
-        await process.stdin.drain()
-        async for line in process.stderr:
+    for attempt in range(1, 5):
+        try:
+            process = await asyncio.create_subprocess_exec(
+                str(_SERVER), "--manage", "--progress", "--watch-parent",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            result = asyncio.create_task(process.stdout.read())
             try:
-                step = json.loads(line)
-            except ValueError:
-                continue
-            total = step.get("total")
-            percent = f" {step.get('completed', 0) * 10 // total * 10}%" if total else ""
-            _report(f"browser {step.get('phase')}{percent}")
-        output = (await result).decode(errors="replace").strip()
-        await process.wait()
-    finally:
-        result.cancel()
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
-    reply = json.loads(output.splitlines()[-1]) if output else {}
-    if not reply.get("ok"):
-        raise RuntimeError(reply.get("error") or f"installazione browser fallita (exit={process.returncode})")
+                request = {"action": "installBrowser", "home": str(HOME), "resume": True}
+                # stdin stays open: closing it tells the runtime that its parent is gone.
+                process.stdin.write(json.dumps(request).encode() + b"\n")
+                await process.stdin.drain()
+                async for line in process.stderr:
+                    try:
+                        step = json.loads(line)
+                    except ValueError:
+                        continue
+                    total = step.get("total")
+                    percent = f" {step.get('completed', 0) * 10 // total * 10}%" if total else ""
+                    _report(f"browser {step.get('phase')}{percent}")
+                output = (await result).decode(errors="replace").strip()
+                await process.wait()
+            finally:
+                result.cancel()
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+                await asyncio.gather(result, return_exceptions=True)
+            reply = json.loads(output.splitlines()[-1]) if output else {}
+            if process.returncode or not reply.get("ok"):
+                raise RuntimeError(reply.get("error") or f"installazione browser fallita (exit={process.returncode})")
+            return
+        except Exception as exc:
+            if attempt == 4:
+                raise
+            _report("")
+            logger.warning("Trawl: browser non installato (tentativo %d/4): %s; riprovo tra %ds", attempt, exc, 2 ** attempt)
+            await asyncio.sleep(2 ** attempt)
 
 
 async def install() -> bool:
